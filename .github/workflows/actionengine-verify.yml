@@ -122,6 +122,52 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
 
+      - name: Block new credentials in the proposed private tree
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          curl -fsSL --connect-timeout 10 --max-time 120 --retry 2 \
+            https://github.com/trufflesecurity/trufflehog/releases/download/v3.100.1/trufflehog_3.100.1_linux_amd64.tar.gz \
+            -o "$work/scanner.tar.gz"
+          printf '%s  %s\n' b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69 "$work/scanner.tar.gz" \
+            | sha256sum --check --status
+          tar -xzf "$work/scanner.tar.gz" -C "$work" trufflehog
+          python3 - "$work" <<'PYTHON'
+          import os, subprocess, sys
+          from pathlib import Path
+
+          scan_dir = Path(sys.argv[1]) / "files"
+          scan_dir.mkdir()
+          changes = subprocess.check_output([
+              "git", "diff", "--raw", "-z", "--no-renames", "--no-abbrev",
+              os.environ["BASE_SHA"], os.environ["SOURCE_SHA"], "--",
+          ]).split(b"\x00")
+          if changes[-1] or len(changes[:-1]) % 2:
+              raise SystemExit("Secret scan could not read changed files.")
+          for index in range(0, len(changes) - 1, 2):
+              item = changes[index].split()
+              if len(item) != 5:
+                  raise SystemExit("Secret scan received an invalid Git record.")
+              if item[1] not in (b"100644", b"100755", b"120000"):
+                  continue
+              path = scan_dir / str(index)
+              with path.open("xb") as output:
+                  subprocess.run(["git", "cat-file", "blob", item[3].decode("ascii")],
+                                 stdout=output, check=True)
+          PYTHON
+          if "$work/trufflehog" filesystem --no-verification --no-update \
+            --fail --fail-on-scan-errors --max-symlink-depth=0 "$work/files" >/dev/null 2>&1; then
+            echo "Secret scan completed for the changed private files."
+          else
+            echo "::error::Secret scan blocked this change. Run the pinned scanner locally to review detections."
+            exit 1
+          fi
+
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
