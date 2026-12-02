@@ -672,13 +672,15 @@ jobs:
             -f description="$description" \
             -f target_url="$TARGET_URL"
 
-          readback="$(gh api "repos/$CANONICAL_REPO/commits/$SOURCE_SHA/status")"
-          jq -e \
-            --arg context "$STATUS_CONTEXT" \
-            --arg state "$state" \
-            --arg target "$TARGET_URL" \
-            '[.statuses[] | select(.context == $context)][0]
-             | .state == $state and .target_url == $target' \
-            <<<"$readback" >/dev/null
-
-          test "$state" = success
+          for wait_seconds in 1 2 4 8 0; do
+            if readback="$(gh api "repos/$CANONICAL_REPO/commits/$SOURCE_SHA/status")" &&
+               jq -e --arg context "$STATUS_CONTEXT" --arg state "$state" --arg target "$TARGET_URL" \
+                 '[.statuses[] | select(.context == $context)][0]
+                  | .state == $state and .target_url == $target' <<<"$readback" >/dev/null; then
+              test "$state" = success
+              exit
+            fi
+            if (( wait_seconds > 0 )); then sleep "$wait_seconds"; fi
+          done
+          echo "::error::GitHub did not return the expected canonical status after bounded retries."
+          exit 1
