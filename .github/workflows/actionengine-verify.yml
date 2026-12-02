@@ -30,11 +30,12 @@ on:
         options:
           - head
           - ci_repair
+          - secret_scan_drill
 
 permissions: {}
 
 concurrency:
-  group: actionengine-${{ inputs.source_sha }}
+  group: actionengine-${{ inputs.purpose == 'secret_scan_drill' && 'drill-' || '' }}${{ inputs.source_sha }}
   cancel-in-progress: true
 
 env:
@@ -60,6 +61,7 @@ jobs:
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
 
       - name: Mint least-privilege App token
+        if: inputs.purpose != 'secret_scan_drill'
         id: app_token
         uses: actions/create-github-app-token@v3
         with:
@@ -69,6 +71,7 @@ jobs:
           repositories: ActionEngine
 
       - name: Post pending canonical status
+        if: inputs.purpose != 'secret_scan_drill'
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
           SOURCE_SHA: ${{ inputs.source_sha }}
@@ -79,9 +82,146 @@ jobs:
             -f description="public CI: exact private SHA verification running" \
             -f target_url="$TARGET_URL"
 
+  secret-scan:
+    name: Secret scan
+    needs: announce
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      reason: ${{ steps.detector.outputs.reason }}
+    steps:
+      - name: Mint read-only checkout token
+        id: app_token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.SWITCHBOARD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SWITCHBOARD_APP_PRIVATE_KEY }}
+          owner: 6th-Element-Labs
+          repositories: ActionEngine
+          permission-contents: read
+
+      - name: Fetch private Git objects for exact SHA
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          test -z "$(find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -print -quit)"
+          git init -q .
+          git remote add origin "https://github.com/$CANONICAL_REPO.git"
+          for attempt in 1 2 3; do
+            if git -c credential.https://github.com.helper='!gh auth git-credential' \
+              fetch --no-tags --no-recurse-submodules --depth=50 origin "$SOURCE_SHA" "$BASE_SHA"; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "Fetch failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
+
+      - name: Verify exact SHA
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: test "$(git rev-parse "$SOURCE_SHA^{commit}")" = "$SOURCE_SHA"
+
+      - name: Block new credentials in the proposed private tree
+        id: detector
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          curl -fsSL --connect-timeout 10 --max-time 120 --retry 2 \
+            https://github.com/trufflesecurity/trufflehog/releases/download/v3.100.1/trufflehog_3.100.1_linux_amd64.tar.gz \
+            -o "$work/scanner.tar.gz"
+          printf '%s  %s\n' b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69 "$work/scanner.tar.gz" \
+            | sha256sum --check --status
+          tar -xzf "$work/scanner.tar.gz" -C "$work" trufflehog
+          python3 - "$work" <<'PYTHON'
+          import os, subprocess, sys
+          from pathlib import Path
+
+          scan_dir = Path(sys.argv[1]) / "files"
+          scan_dir.mkdir()
+          changes = subprocess.check_output([
+              "git", "diff", "--raw", "-z", "--no-renames", "--no-abbrev",
+              os.environ["BASE_SHA"], os.environ["SOURCE_SHA"], "--",
+          ]).split(b"\x00")
+          if changes[-1] or len(changes[:-1]) % 2:
+              raise SystemExit("Secret scan could not read changed files.")
+          for index in range(0, len(changes) - 1, 2):
+              item = changes[index].split()
+              if len(item) != 5:
+                  raise SystemExit("Secret scan received an invalid Git record.")
+              if item[1] not in (b"100644", b"100755", b"120000"):
+                  continue
+              path = scan_dir / str(index)
+              with path.open("xb") as output:
+                  subprocess.run(["git", "cat-file", "blob", item[3].decode("ascii")],
+                                 stdout=output, check=True)
+          PYTHON
+          result=0
+          "$work/trufflehog" filesystem --no-verification --no-update \
+            --fail --fail-on-scan-errors --max-symlink-depth=0 "$work/files" >/dev/null 2>&1 || result=$?
+          case "$result" in
+            0) echo "Secret scan completed for the changed private files." ;;
+            183)
+              echo "reason=credential-candidate" >> "$GITHUB_OUTPUT"
+              echo "::error::Secret scan blocked this change. Review detections locally."
+              exit 1
+              ;;
+            *)
+              echo "::error::Secret scan did not complete."
+              exit 1
+              ;;
+          esac
+
+  notify-fleet:
+    name: Notify Fleet of blocked secret scan
+    needs: secret-scan
+    if: ${{ always() && needs.secret-scan.result == 'failure' && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Assume Fleet notification role
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.ACTIONENGINE_FLEET_ALERT_ROLE_ARN }}
+          role-session-name: ae-secret-scan-${{ github.run_id }}
+          aws-region: us-east-1
+          role-duration-seconds: 900
+
+      - name: Publish redacted decision
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SCAN_REASON: ${{ needs.secret-scan.outputs.reason }}
+          PURPOSE: ${{ inputs.purpose }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+          build="$GITHUB_RUN_ID"
+          if [[ "$PURPOSE" == secret_scan_drill ]]; then build="drill-$build"; fi
+          reason=scan-incomplete
+          if [[ "$SCAN_REASON" == credential-candidate ]]; then reason="$SCAN_REASON"; fi
+          detail=$(jq -cn --arg build "$build" --arg commit "$SOURCE_SHA" --arg outcome "$reason" '$ARGS.named')
+          entries=$(jq -cn --arg detail "$detail" '[{Source:"taikun.ci.actionengine",DetailType:"ActionEngine secret scan blocked",Detail:$detail}]')
+          response=$(aws events put-events --entries "$entries" --output json)
+          jq -e '.FailedEntryCount == 0 and (.Entries[0].EventId | type == "string")' <<<"$response" >/dev/null
+          echo "Fleet notification accepted by EventBridge."
+
   lint:
     name: Lint and policy
-    needs: announce
+    needs: [announce, secret-scan]
+    if: inputs.purpose != 'secret_scan_drill'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -122,52 +262,6 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
 
-      - name: Block new credentials in the proposed private tree
-        env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          BASE_SHA: ${{ inputs.base_sha }}
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          curl -fsSL --connect-timeout 10 --max-time 120 --retry 2 \
-            https://github.com/trufflesecurity/trufflehog/releases/download/v3.100.1/trufflehog_3.100.1_linux_amd64.tar.gz \
-            -o "$work/scanner.tar.gz"
-          printf '%s  %s\n' b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69 "$work/scanner.tar.gz" \
-            | sha256sum --check --status
-          tar -xzf "$work/scanner.tar.gz" -C "$work" trufflehog
-          python3 - "$work" <<'PYTHON'
-          import os, subprocess, sys
-          from pathlib import Path
-
-          scan_dir = Path(sys.argv[1]) / "files"
-          scan_dir.mkdir()
-          changes = subprocess.check_output([
-              "git", "diff", "--raw", "-z", "--no-renames", "--no-abbrev",
-              os.environ["BASE_SHA"], os.environ["SOURCE_SHA"], "--",
-          ]).split(b"\x00")
-          if changes[-1] or len(changes[:-1]) % 2:
-              raise SystemExit("Secret scan could not read changed files.")
-          for index in range(0, len(changes) - 1, 2):
-              item = changes[index].split()
-              if len(item) != 5:
-                  raise SystemExit("Secret scan received an invalid Git record.")
-              if item[1] not in (b"100644", b"100755", b"120000"):
-                  continue
-              path = scan_dir / str(index)
-              with path.open("xb") as output:
-                  subprocess.run(["git", "cat-file", "blob", item[3].decode("ascii")],
-                                 stdout=output, check=True)
-          PYTHON
-          if "$work/trufflehog" filesystem --no-verification --no-update \
-            --fail --fail-on-scan-errors --max-symlink-depth=0 "$work/files" >/dev/null 2>&1; then
-            echo "Secret scan completed for the changed private files."
-          else
-            echo "::error::Secret scan blocked this change. Run the pinned scanner locally to review detections."
-            exit 1
-          fi
-
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -195,7 +289,8 @@ jobs:
 
   unit:
     name: Unit and contracts
-    needs: announce
+    needs: [announce, secret-scan]
+    if: inputs.purpose != 'secret_scan_drill'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -324,7 +419,8 @@ jobs:
 
   base:
     name: Base coverage gate
-    needs: announce
+    needs: [announce, secret-scan]
+    if: inputs.purpose != 'secret_scan_drill'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -440,7 +536,8 @@ jobs:
 
   maxwell-ui-freeze:
     name: Maxwell UI freeze
-    needs: announce
+    needs: [announce, secret-scan]
+    if: inputs.purpose != 'secret_scan_drill'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -528,9 +625,10 @@ jobs:
 
   report:
     name: Publish canonical verdict
-    if: always()
+    if: ${{ always() && inputs.purpose != 'secret_scan_drill' }}
     needs:
       - announce
+      - secret-scan
       - lint
       - unit
       - base
@@ -552,6 +650,7 @@ jobs:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           ANNOUNCE: ${{ needs.announce.result }}
+          SCAN: ${{ needs.secret-scan.result }}
           LINT: ${{ needs.lint.result }}
           UNIT: ${{ needs.unit.result }}
           BASE: ${{ needs.base.result }}
@@ -560,7 +659,7 @@ jobs:
           set -euo pipefail
           state=failure
           description="public CI: one or more verification legs failed"
-          if [ "$ANNOUNCE" = success ] && [ "$LINT" = success ] && \
+          if [ "$ANNOUNCE" = success ] && [ "$SCAN" = success ] && [ "$LINT" = success ] && \
              [ "$UNIT" = success ] && [ "$BASE" = success ] && \
              [ "$UI" = success ]; then
             state=success
