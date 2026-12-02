@@ -14,6 +14,14 @@ on:
         description: "Disposable projectplanner-ci tag containing the exact canonical SHA"
         required: true
         type: string
+      source_mode:
+        description: Where the verifier reads the canonical SHA
+        required: false
+        default: mirror
+        type: choice
+        options:
+          - mirror
+          - private
       source_sha:
         description: "Exact canonical SHA to verify and stamp"
         required: true
@@ -52,12 +60,17 @@ jobs:
       - name: Validate exact-SHA request
         env:
           SOURCE_REF: ${{ inputs.source_ref }}
+          SOURCE_MODE: ${{ inputs.source_mode }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           BASE_SHA: ${{ inputs.base_sha }}
           PURPOSE: ${{ inputs.purpose }}
         run: |
           set -euo pipefail
-          [[ "$SOURCE_REF" =~ ^refs/tags/ci/[A-Za-z0-9._/-]+$ ]]
+          if [[ "$SOURCE_MODE" == mirror ]]; then
+            [[ "$SOURCE_REF" =~ ^refs/tags/ci/[A-Za-z0-9._/-]+$ ]]
+          else
+            [[ "$SOURCE_MODE" == private && "$SOURCE_REF" == "$SOURCE_SHA" ]]
+          fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$PURPOSE" =~ ^(head|merge_group|ci_repair)$ ]]
@@ -93,10 +106,23 @@ jobs:
       lane: ${{ steps.lane.outputs.lane }}
       summary: ${{ steps.classify.outputs.summary }}
     steps:
-      - name: Check out exact scratchpad ref
+      - name: Mint private source read token
+        id: private_source
+        if: inputs.source_mode == 'private'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.SWITCHBOARD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SWITCHBOARD_APP_PRIVATE_KEY }}
+          owner: 6th-Element-Labs
+          repositories: projectplanner
+          permission-contents: read
+
+      - name: Check out exact source SHA
         id: checkout
         uses: actions/checkout@v5
         with:
+          repository: ${{ inputs.source_mode == 'private' && env.CANONICAL_REPO || github.repository }}
+          token: ${{ inputs.source_mode == 'private' && steps.private_source.outputs.token || github.token }}
           ref: ${{ inputs.source_ref }}
           fetch-depth: 0
           persist-credentials: false
