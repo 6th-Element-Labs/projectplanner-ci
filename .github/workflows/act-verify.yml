@@ -1,0 +1,267 @@
+# The trusted runner only reads tracked blobs. Candidate code runs in disposable
+# containers. Keep source, check output, credentials and caches off the public repo.
+name: act-verify
+run-name: ACT verify ${{ inputs.source_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact private commit
+        type: string
+        required: true
+      base_sha:
+        description: PR base or first parent of main
+        type: string
+        required: true
+      pr_number:
+        description: Open PR number or 0 for current main
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: act-verify-${{ inputs.source_sha }}
+  cancel-in-progress: false
+env:
+  CANONICAL_REPO: 6th-Element-Labs/taikun-costbot
+  STATUS_CONTEXT: fleet/security-qualification
+  TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  BASE_SHA: ${{ inputs.base_sha }}
+  PR_NUMBER: ${{ inputs.pr_number }}
+jobs:
+  announce:
+    if: github.repository == '6th-Element-Labs/projectplanner-ci' && github.ref == 'refs/heads/master' && github.event.repository.visibility == 'public' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create scoped installation token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.SWITCHBOARD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SWITCHBOARD_APP_PRIVATE_KEY }}
+          owner: 6th-Element-Labs
+          repositories: taikun-costbot
+          permission-contents: read
+          permission-pull-requests: read
+          permission-statuses: write
+      - name: Confirm current canonical head and publish pending
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PR_NUMBER" =~ ^(0|[1-9][0-9]*)$ ]]
+          gh api "repos/$CANONICAL_REPO" | jq -e '.private == true and .default_branch == "main"' >/dev/null
+          if [[ "$PR_NUMBER" == 0 ]]; then
+            gh api "repos/$CANONICAL_REPO/commits/main" | jq -e \
+              '.sha==env.SOURCE_SHA and .parents[0].sha==env.BASE_SHA' >/dev/null
+          else
+            gh api "repos/$CANONICAL_REPO/pulls/$PR_NUMBER" | jq -e '
+              .state=="open" and .draft==false and .head.repo.full_name==env.CANONICAL_REPO and
+              .head.sha==env.SOURCE_SHA and .base.ref=="main" and .base.sha==env.BASE_SHA' >/dev/null
+          fi
+          gh api "repos/$CANONICAL_REPO/statuses/$SOURCE_SHA" --silent \
+            -f context="$STATUS_CONTEXT" -f state=pending -f target_url="$TARGET_URL" \
+            -f description="ACT verification running on the public CI runner"
+
+  secret-scan:
+    needs: announce
+    if: github.repository == '6th-Element-Labs/projectplanner-ci' && github.ref == 'refs/heads/master' && github.event.repository.visibility == 'public' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Create scoped installation token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.SWITCHBOARD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SWITCHBOARD_APP_PRIVATE_KEY }}
+          owner: 6th-Element-Labs
+          repositories: taikun-costbot
+          permission-contents: read
+      - name: Fetch exact private objects without persisting credentials
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin "https://github.com/$CANONICAL_REPO.git"
+          for attempt in 1 2 3; do
+            if git -c credential.https://github.com.helper='!gh auth git-credential' \
+              fetch -q --no-tags --no-recurse-submodules --depth=1 origin "$SOURCE_SHA" "$BASE_SHA" >/dev/null 2>&1; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then exit 1; fi
+            sleep "$((attempt * 10))"
+          done
+          test "$(git rev-parse "$SOURCE_SHA^{commit}")" = "$SOURCE_SHA"
+          test "$(git rev-parse "$BASE_SHA^{commit}")" = "$BASE_SHA"
+      - name: Block new credentials in the proposed private tree
+        id: detector
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          curl -fsSL --connect-timeout 10 --max-time 120 --retry 2 \
+            https://github.com/trufflesecurity/trufflehog/releases/download/v3.100.1/trufflehog_3.100.1_linux_amd64.tar.gz \
+            -o "$work/scanner.tar.gz"
+          printf '%s  %s\n' b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69 "$work/scanner.tar.gz" \
+            | sha256sum --check --status
+          tar -xzf "$work/scanner.tar.gz" -C "$work" trufflehog
+          python3 - "$work" <<'PYTHON'
+          import os, subprocess, sys
+          from pathlib import Path
+
+          scan_dir = Path(sys.argv[1]) / "files"
+          scan_dir.mkdir()
+          changes = subprocess.check_output([
+              "git", "diff", "--raw", "-z", "--no-renames", "--no-abbrev",
+              os.environ["BASE_SHA"], os.environ["SOURCE_SHA"], "--",
+          ]).split(b"\x00")
+          if changes[-1] or len(changes[:-1]) % 2:
+              raise SystemExit("Secret scan could not read changed files.")
+          for index in range(0, len(changes) - 1, 2):
+              item = changes[index].split()
+              if len(item) != 5:
+                  raise SystemExit("Secret scan received an invalid Git record.")
+              if item[1] not in (b"100644", b"100755", b"120000"):
+                  continue
+              path = scan_dir / str(index)
+              with path.open("xb") as output:
+                  subprocess.run(["git", "cat-file", "blob", item[3].decode("ascii")],
+                                 stdout=output, check=True)
+          PYTHON
+          result=0
+          "$work/trufflehog" filesystem --no-verification --no-update \
+            --fail --fail-on-scan-errors --max-symlink-depth=0 "$work/files" >/dev/null 2>&1 || result=$?
+          case "$result" in
+            0) echo "Secret scan completed for the changed private files." ;;
+            183)
+              echo "reason=credential-candidate" >> "$GITHUB_OUTPUT"
+              echo "::error::Secret scan blocked this change. Review detections locally."
+              exit 1
+              ;;
+            *)
+              echo "::error::Secret scan did not complete."
+              exit 1
+              ;;
+          esac
+
+  qualification:
+    needs: secret-scan
+    if: github.repository == '6th-Element-Labs/projectplanner-ci' && github.ref == 'refs/heads/master' && github.event.repository.visibility == 'public' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Create scoped installation token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.SWITCHBOARD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SWITCHBOARD_APP_PRIVATE_KEY }}
+          owner: 6th-Element-Labs
+          repositories: taikun-costbot
+          permission-contents: read
+      - name: Fetch exact private objects without persisting credentials
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin "https://github.com/$CANONICAL_REPO.git"
+          for attempt in 1 2 3; do
+            if git -c credential.https://github.com.helper='!gh auth git-credential' \
+              fetch -q --no-tags --no-recurse-submodules --depth=1 origin "$SOURCE_SHA" "$BASE_SHA" >/dev/null 2>&1; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then exit 1; fi
+            sleep "$((attempt * 10))"
+          done
+          test "$(git rev-parse "$SOURCE_SHA^{commit}")" = "$SOURCE_SHA"
+          test "$(git rev-parse "$BASE_SHA^{commit}")" = "$BASE_SHA"
+      - name: Run the four pinned checks without forwarding credentials
+        run: |
+          set -euo pipefail
+          # Treat private data only as input. Never execute it on the host or
+          # evaluate candidate-provided runner flags. Review recipe changes here.
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, tempfile
+
+          sha = os.environ["SOURCE_SHA"]
+          blob = subprocess.check_output(["git", "show", sha + ":deploy/ci/qualification.json"])
+          if hashlib.sha256(blob).hexdigest() != "c14bcb705337b4360ca479e4430e104067bb9dd2d38d076f0f8d5bab40a32458":
+              raise SystemExit("Unreviewed test recipe. Check the private recipe against the CI pin.")
+          steps = json.loads(blob)["steps"]
+          source = pathlib.Path(tempfile.mkdtemp(dir=os.environ["RUNNER_TEMP"]))
+          source.chmod(0o755)
+          with subprocess.Popen(["git", "archive", sha], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as archive:
+              unpack = subprocess.run(["tar", "-xf", "-", "--no-same-owner", "-C", source],
+                                      stdin=archive.stdout, stderr=subprocess.DEVNULL)
+              if unpack.returncode or archive.wait():
+                  raise SystemExit("Source export failed.")
+          for index, step in enumerate(steps):
+              print(f"Starting check {index+1} of 4", flush=True)
+              args = ["docker", "run", "--rm", "--security-opt=no-new-privileges",
+                      "-v", f"{source}:/workspace" + (":ro" if index < 3 else ""),
+                      "-w", "/workspace/" + step.get("dir", ""), "--entrypoint", step["entrypoint"]]
+              if index < 3:
+                  args += ["--network=none"]
+              else:
+                  args += ["--shm-size=1g", "-e", f"FLOW_CI_REVISION={sha}"]
+                  for key in ["GITHUB_RUN_ID", "GITHUB_REPOSITORY", "GITHUB_ACTIONS", "GITHUB_REF"]:
+                      args += ["-e", key]
+              with tempfile.TemporaryFile() as log:
+                  run = subprocess.run([*args, step["name"], *step["args"]], stdout=log, stderr=subprocess.STDOUT)
+                  if run.returncode:
+                      log.seek(0)
+                      data = log.read()
+                      # Only fixed labels go to public logs, never private test output.
+                      category = "container" if run.returncode == 125 else "test"
+                      for hint, label in [(b"Unable to locate package", "packages"), (b"Failed to fetch", "download"),
+                                          (b"Failed to install browsers", "browser install"), (b"= FAILURES =", "pytest"),
+                                          (b"Traceback (most recent call last)", "python")]:
+                          if hint in data:
+                              category = label
+                              break
+                      raise SystemExit(f"Check {index+1} failed ({category}).")
+                  if index == 3:
+                      log.seek(0)
+                      receipt = f"FLOW_OPERATOR_CHECKS_PASSED {sha} {os.environ['GITHUB_RUN_ID']}".encode()
+                      if log.read().splitlines()[-1:] != [receipt]:
+                          raise SystemExit("Missing final operator receipt.")
+          print("All four checks and exact-commit receipt passed.")
+          PY
+
+  report:
+    needs: [announce, secret-scan, qualification]
+    if: always() && needs.announce.result == 'success' && github.repository == '6th-Element-Labs/projectplanner-ci' && github.ref == 'refs/heads/master' && github.event.repository.visibility == 'public' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create scoped installation token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.SWITCHBOARD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SWITCHBOARD_APP_PRIVATE_KEY }}
+          owner: 6th-Element-Labs
+          repositories: taikun-costbot
+          permission-statuses: write
+      - name: Report exact-commit result from a fresh runner
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          SCAN: ${{ needs.secret-scan.result }}
+          CHECKS: ${{ needs.qualification.result }}
+        run: |
+          set -euo pipefail
+          state=failure
+          if [[ "$SCAN" == success && "$CHECKS" == success ]]; then state=success; fi
+          gh api "repos/$CANONICAL_REPO/statuses/$SOURCE_SHA" --silent \
+            -f context="$STATUS_CONTEXT" -f state="$state" -f target_url="$TARGET_URL" \
+            -f description="ACT CI • secret scan $SCAN • qualification $CHECKS"
+          test "$state" = success
