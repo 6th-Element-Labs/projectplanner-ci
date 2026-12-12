@@ -10,11 +10,11 @@ on:
         type: string
         required: true
       base_sha:
-        description: PR base or first parent of main
+        description: PR base or first parent of the main or queue commit
         type: string
         required: true
       pr_number:
-        description: Open PR number or 0 for current main
+        description: Open PR number, queue for a live merge group, or 0 for current main
         type: string
         required: true
 permissions: {}
@@ -51,9 +51,17 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$PR_NUMBER" =~ ^(0|[1-9][0-9]*)$ ]]
+          [[ "$PR_NUMBER" =~ ^(queue|0|[1-9][0-9]*)$ ]]
           gh api "repos/$CANONICAL_REPO" | jq -e '.private == true and .default_branch == "main"' >/dev/null
-          if [[ "$PR_NUMBER" == 0 ]]; then
+          if [[ "$PR_NUMBER" == queue ]]; then
+            # Bind the exact SHA to a live GitHub-managed branch, not a PR or an
+            # arbitrary dispatch. A stacked group can have a prior group as parent.
+            gh api --paginate "repos/$CANONICAL_REPO/branches?per_page=100" | jq -es '
+              any(.[][]; (.name | startswith("gh-readonly-queue/main/")) and
+                .commit.sha==env.SOURCE_SHA)' >/dev/null
+            gh api "repos/$CANONICAL_REPO/git/commits/$SOURCE_SHA" | jq -e '
+              .sha==env.SOURCE_SHA and .parents[0].sha==env.BASE_SHA' >/dev/null
+          elif [[ "$PR_NUMBER" == 0 ]]; then
             gh api "repos/$CANONICAL_REPO/commits/main" | jq -e \
               '.sha==env.SOURCE_SHA and .parents[0].sha==env.BASE_SHA' >/dev/null
           else

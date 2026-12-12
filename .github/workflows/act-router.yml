@@ -36,7 +36,7 @@ jobs:
           permission-pull-requests: read
           permission-contents: read
           permission-statuses: read
-      - name: Route eligible same-repository pull requests
+      - name: Route queue commits and eligible same-repository pull requests
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
           ROUTER_TOKEN: ${{ github.token }}
@@ -49,10 +49,32 @@ jobs:
           gh api "repos/$repo" | jq -e '.private == true and .default_branch == "main"' >/dev/null
           prs=$(gh api --paginate "repos/$repo/pulls?state=open&base=main&per_page=100" \
             | jq -r --arg repo "$repo" '.[] | select(.draft==false and .head.repo.full_name==$repo) | [.number,.head.sha,.base.sha] | @tsv')
+          # GitHub creates a new integration commit for each merge group.
+          # Route only the reserved main queue namespace. Never log branch names.
+          queue=$(gh api --paginate "repos/$repo/branches?per_page=100" | jq -rs '
+            [.[][] | select(.name | startswith("gh-readonly-queue/main/")) | .commit.sha] | unique[]')
           if [[ "$PROBE" == true ]]; then
             gh api "repos/$repo/commits/main/statuses" --silent
-            echo "Verified canonical repository, PR and status access."
+            echo "Verified canonical repository, branch, PR and status access."
             exit 0
+          fi
+          read_status() {
+            latest=$(gh api "repos/$repo/commits/$sha/statuses?per_page=100" | jq -r '
+              [.[] | select(.context=="fleet/security-qualification" and .creator.login=="switchboard-ci-status[bot]")][0] |
+              if . == null or (.state=="pending" and (now-(.created_at|fromdateiso8601)>5400))
+              then "missing" else .state end')
+          }
+          if [[ -z "$FORCE" ]]; then
+            while read -r sha; do
+              [[ -n "$sha" ]] || continue
+              [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+              read_status
+              [[ "$latest" == missing ]] || continue
+              base=$(gh api "repos/$repo/git/commits/$sha" --jq '.parents[0].sha')
+              [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+              GH_TOKEN="$ROUTER_TOKEN" gh workflow run act-verify.yml --repo "$GITHUB_REPOSITORY" \
+                --ref master -f pr_number=queue -f source_sha="$sha" -f base_sha="$base"
+            done <<<"$queue"
           fi
           found=false
           while read -r number sha base; do
@@ -66,10 +88,7 @@ jobs:
                 echo "Head does not have a readable CI recipe."
                 continue
               fi
-              latest=$(gh api "repos/$repo/commits/$sha/statuses?per_page=100" | jq -r '
-                [.[] | select(.context=="fleet/security-qualification" and .creator.login=="switchboard-ci-status[bot]")][0] |
-                if . == null or (.state=="pending" and (now-(.created_at|fromdateiso8601)>5400))
-                then "missing" else .state end')
+              read_status
               [[ "$latest" == missing ]] || continue
             fi
             GH_TOKEN="$ROUTER_TOKEN" gh workflow run act-verify.yml --repo "$GITHUB_REPOSITORY" \
