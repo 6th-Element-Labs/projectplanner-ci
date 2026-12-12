@@ -1,0 +1,78 @@
+# ACT CI shares the ActionEngine router and exact-SHA verification model.
+name: act-router
+run-name: ACT public CI router
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_pr_number:
+        description: Optional open PR to recheck
+        type: string
+      probe:
+        description: Verify App access without running tests or posting a status
+        type: boolean
+        default: false
+permissions:
+  actions: write
+  contents: read
+concurrency:
+  group: act-public-ci-router
+  cancel-in-progress: false
+jobs:
+  route:
+    if: github.repository == '6th-Element-Labs/projectplanner-ci' && github.ref == 'refs/heads/master' && github.event.repository.visibility == 'public' && github.event.repository.private == false && (vars.ACT_CI_ENABLED == 'true' || inputs.probe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create scoped installation token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.SWITCHBOARD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SWITCHBOARD_APP_PRIVATE_KEY }}
+          owner: 6th-Element-Labs
+          repositories: taikun-costbot
+          permission-pull-requests: read
+          permission-contents: read
+          permission-statuses: read
+      - name: Route eligible same-repository pull requests
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          ROUTER_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force_pr_number }}
+          PROBE: ${{ inputs.probe }}
+        run: |
+          set -euo pipefail
+          repo=6th-Element-Labs/taikun-costbot
+          [[ -z "$FORCE" || "$FORCE" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$repo" | jq -e '.private == true and .default_branch == "main"' >/dev/null
+          prs=$(gh api --paginate "repos/$repo/pulls?state=open&base=main&per_page=100" \
+            | jq -r --arg repo "$repo" '.[] | select(.draft==false and .head.repo.full_name==$repo) | [.number,.head.sha,.base.sha] | @tsv')
+          if [[ "$PROBE" == true ]]; then
+            gh api "repos/$repo/commits/main/statuses" --silent
+            echo "Verified canonical repository, PR and status access."
+            exit 0
+          fi
+          found=false
+          while read -r number sha base; do
+            [[ -n "$number" ]] || continue
+            [[ -z "$FORCE" || "$number" == "$FORCE" ]] || continue
+            found=true
+            [[ "$number" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ && "$base" =~ ^[0-9a-f]{40}$ ]]
+            if [[ -z "$FORCE" ]]; then
+              # Pre-migration branches must take the new private recipe before verification.
+              if ! gh api "repos/$repo/contents/deploy/ci/qualification.json?ref=$sha" --silent 2>/dev/null; then
+                echo "Head does not have a readable CI recipe."
+                continue
+              fi
+              latest=$(gh api "repos/$repo/commits/$sha/statuses?per_page=100" | jq -r '
+                [.[] | select(.context=="fleet/security-qualification" and .creator.login=="switchboard-ci-status[bot]")][0] |
+                if . == null or (.state=="pending" and (now-(.created_at|fromdateiso8601)>5400))
+                then "missing" else .state end')
+              [[ "$latest" == missing ]] || continue
+            fi
+            GH_TOKEN="$ROUTER_TOKEN" gh workflow run act-verify.yml --repo "$GITHUB_REPOSITORY" \
+              --ref master -f pr_number="$number" -f source_sha="$sha" -f base_sha="$base"
+          done <<<"$prs"
+          [[ -z "$FORCE" || "$found" == true ]]
