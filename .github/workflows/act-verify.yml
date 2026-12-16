@@ -224,7 +224,11 @@ jobs:
                   for key in ["GITHUB_RUN_ID", "GITHUB_REPOSITORY", "GITHUB_ACTIONS", "GITHUB_REF"]:
                       args += ["-e", key]
               with tempfile.TemporaryFile() as log:
-                  run = subprocess.run([*args, step["name"], *step["args"]], stdout=log, stderr=subprocess.STDOUT)
+                  image = step["name"]
+                  if index > 0 and subprocess.run(["docker", "pull", image], stdout=log, stderr=subprocess.STDOUT).returncode:
+                      print(f"Using pinned mirror for check {index+1}", flush=True)
+                      image = "mirror.gcr.io/" + ("" if "/" in image else "library/") + image
+                  run = subprocess.run([*args, image, *step["args"]], stdout=log, stderr=subprocess.STDOUT)
                   if run.returncode:
                       log.seek(0)
                       data = log.read()
