@@ -198,7 +198,7 @@ jobs:
           # Treat private data only as input. Never execute it on the host or
           # evaluate candidate-provided runner flags. Review recipe changes here.
           python3 -I - <<'PY'
-          import hashlib, json, os, pathlib, subprocess, tempfile
+          import hashlib, json, os, pathlib, re, subprocess, tempfile
 
           sha = os.environ["SOURCE_SHA"]
           blob = subprocess.check_output(["git", "show", sha + ":deploy/ci/qualification.json"])
@@ -240,6 +240,10 @@ jobs:
                           if hint in data:
                               category = label
                               break
+                      # Test ids go only to the private commit status, in the next steps.
+                      ids = sorted({m.decode() for m in re.findall(rb"^(?:FAILED|ERROR) ([\w./:\[\]-]+)", data, re.M)})
+                      detail = f"Check {index+1} failed ({category})" + (": " + ", ".join(ids) if ids else "")
+                      pathlib.Path(os.environ["RUNNER_TEMP"], "detail").write_text(detail[:140])
                       raise SystemExit(f"Check {index+1} failed ({category}).")
                   if index == 3:
                       log.seek(0)
@@ -248,6 +252,26 @@ jobs:
                           raise SystemExit("Missing final operator receipt.")
           print("All four checks and exact-commit receipt passed.")
           PY
+      - name: Create status token after the checks have stopped
+        id: detail_token
+        if: failure()
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.SWITCHBOARD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SWITCHBOARD_APP_PRIVATE_KEY }}
+          owner: 6th-Element-Labs
+          repositories: taikun-costbot
+          permission-statuses: write
+      - name: Name the failed tests on the private commit only
+        if: failure()
+        env:
+          GH_TOKEN: ${{ steps.detail_token.outputs.token }}
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/detail"
+          gh api "repos/$CANONICAL_REPO/statuses/$SOURCE_SHA" --silent \
+            -f context="$STATUS_CONTEXT" -f state=failure -f target_url="$TARGET_URL" \
+            -F description=@"$RUNNER_TEMP/detail"
 
   report:
     needs: [announce, secret-scan, qualification]
@@ -273,6 +297,11 @@ jobs:
           set -euo pipefail
           state=failure
           if [[ "$SCAN" == success && "$CHECKS" == success ]]; then state=success; fi
+          # Keep the failure this run already posted with the failed test names.
+          if [[ "$CHECKS" == failure ]] && gh api "repos/$CANONICAL_REPO/commits/$SOURCE_SHA/statuses" | jq -e '
+              [.[] | select(.context==env.STATUS_CONTEXT)][0] | .state=="failure" and .target_url==env.TARGET_URL' >/dev/null; then
+            exit 1
+          fi
           gh api "repos/$CANONICAL_REPO/statuses/$SOURCE_SHA" --silent \
             -f context="$STATUS_CONTEXT" -f state="$state" -f target_url="$TARGET_URL" \
             -f description="ACT CI • secret scan $SCAN • qualification $CHECKS"
